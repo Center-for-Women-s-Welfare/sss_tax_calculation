@@ -315,6 +315,168 @@ calculate_state_taxable_income <- function(calculations_df,
 
 # ---------- STATE TAX CREDITS ---------------------------------------
 
+# This is a handler for credits that have different amounts for school-age
+# children vs. younger children, and that are additive across multiple
+# components (e.g., CO Family Affordability Tax Credit).
+.calculate_additive_credit <- function(calculations_df, credit_rows, bracket_rows, var) {
+  component_columns <- list(
+    per_child_under6 = "children_under6",
+    per_child_6plus = "children_6plus"
+  )
+  
+  methods <- unique(credit_rows$calculation_method)
+  if (anyNA(methods) || any(!methods %in% names(component_columns))) {
+    stop("Unsupported additive component method for credit '", var, "'.")
+  }
+  
+  required <- c(
+    "starting_income", "children",
+    unique(unlist(component_columns[methods], use.names = FALSE))
+  )
+  missing <- setdiff(required, names(calculations_df))
+  if (length(missing) > 0L) {
+    stop("Credit '", var, "' requires columns: ", paste(missing, collapse = ", "), ".")
+  }
+  
+  if (any(vapply(
+    calculations_df[required],
+    function(x) !is.numeric(x) || any(!is.finite(x)) || any(x < 0),
+    logical(1)
+  ))) {
+    stop("Credit '", var, "' requires nonnegative, finite income and child counts.")
+  }
+  if (anyNA(calculations_df$state_filing_status)) {
+    stop("Credit '", var, "' requires a non-missing state filing status.")
+  }
+  
+  snapshots <- unique(as.character(credit_rows$effective_date))
+  bracket_snapshots <- unique(as.character(bracket_rows$effective_date))
+  if (length(snapshots) != 1L || is.na(snapshots) ||
+      anyNA(bracket_snapshots) || any(bracket_snapshots != snapshots)) {
+    stop(
+      "Credit '", var, "' requires one matching credit snapshot; ",
+      "set state_credit_effective_date."
+    )
+  }
+  
+  flags <- unique(credit_rows$refundable)
+  if (length(flags) != 1L || is.na(flags) || !flags %in% c(0, 1)) {
+    stop("Credit '", var, "' must have one refundable flag (0 or 1).")
+  }
+  
+  credit_rows$filing_status[is.na(credit_rows$filing_status)] <- "all"
+  bracket_rows$filing_status[is.na(bracket_rows$filing_status)] <- "all"
+  
+  if (anyDuplicated(credit_rows[c("calculation_method", "filing_status")])) {
+    stop("Duplicate additive component definitions for credit '", var, "'.")
+  }
+  if (anyNA(bracket_rows$calculation_method) ||
+      any(!bracket_rows$calculation_method %in% methods)) {
+    stop("Bracket method has no matching component for credit '", var, "'.")
+  }
+  
+  for (i in seq_len(nrow(bracket_rows))) {
+    bracket <- bracket_rows[i, , drop = FALSE]
+    if (!any(
+      credit_rows$calculation_method == bracket$calculation_method &
+      (bracket$filing_status == "all" |
+       credit_rows$filing_status %in% c(bracket$filing_status, "all"))
+    )) {
+      stop("Bracket filing status has no matching component for credit '", var, "'.")
+    }
+  }
+  
+  if (nrow(bracket_rows) > 0L &&
+      (anyNA(bracket_rows$income_min) || anyNA(bracket_rows$income_max) ||
+       anyNA(bracket_rows$value) ||
+       any(bracket_rows$income_min > bracket_rows$income_max))) {
+    stop("Invalid additive component brackets for credit '", var, "'.")
+  }
+  
+  if (nrow(bracket_rows) > 0L) {
+    overlaps <- bracket_rows %>%
+      dplyr::group_by(calculation_method, filing_status, num_children) %>%
+      dplyr::arrange(income_min, .by_group = TRUE) %>%
+      dplyr::summarise(
+        overlap = any(income_min <= dplyr::lag(cummax(income_max), default = -Inf)),
+        .groups = "drop"
+      )
+    if (any(overlaps$overlap)) {
+      stop("Overlapping additive component brackets for credit '", var, "'.")
+    }
+  }
+  
+  total <- rep(0, nrow(calculations_df))
+  
+  for (method in methods) {
+    definitions <- credit_rows[
+      credit_rows$calculation_method == method, , drop = FALSE
+    ]
+    method_brackets <- bracket_rows[
+      bracket_rows$calculation_method == method, , drop = FALSE
+    ]
+    
+    for (i in seq_len(nrow(definitions))) {
+      definition <- definitions[i, , drop = FALSE]
+      fs <- definition$filing_status[[1]]
+      
+      eligible <- if (fs == "all") {
+        !calculations_df$state_filing_status %in%
+          setdiff(definitions$filing_status, "all")
+      } else {
+        calculations_df$state_filing_status == fs
+      }
+      idx <- which(eligible)
+      brackets <- method_brackets[
+        fs == "all" | method_brackets$filing_status %in% c(fs, "all"), , drop = FALSE
+      ]
+      
+      if (nrow(brackets) > 0L && !is.na(definition$value[[1]])) {
+        stop("Credit '", var, "' has both flat and bracket values for component ", method, ".")
+      }
+      if (nrow(brackets) == 0L && is.na(definition$value[[1]])) {
+        stop("Credit '", var, "' has no values for component ", method, " (", fs, ").")
+      }
+      if (length(idx) == 0L) next
+      
+      if (nrow(brackets) > 0L) {
+        bracket_income <- floor(calculations_df$starting_income[idx] + 0.5)
+        values <- .bracket_lookup(
+          income = bracket_income,
+          filing_status = calculations_df$state_filing_status[idx],
+          bracket_df = brackets,
+          children = calculations_df$children[idx]
+        )
+        
+        for (j in which(is.na(values))) {
+          relevant <- brackets[
+            brackets$filing_status %in%
+              c(calculations_df$state_filing_status[idx[j]], "all") &
+              (is.na(brackets$num_children) |
+                 brackets$num_children == calculations_df$children[idx[j]]),
+            , drop = FALSE
+          ]
+          income <- bracket_income[j]
+          if (nrow(relevant) > 0L && !is.na(income) &&
+              income >= min(relevant$income_min) &&
+              income <= max(relevant$income_max)) {
+            stop("Income falls in a bracket gap for credit '", var, "', component ", method, ".")
+          }
+        }
+        values[is.na(values)] <- 0
+      } else {
+        values <- rep(definition$value[[1]], length(idx))
+      }
+      
+      total[idx] <- total[idx] + apply_calculation_method(
+        values, method, calculations_df[idx, , drop = FALSE], var_name = var
+      )
+    }
+  }
+  
+  list(value = total, refundable = as.integer(flags[[1]]))
+}
+
 #' Calculate State Tax Credits
 #'
 #' Applies state-level tax credits — both flat/per-unit credits and
@@ -371,6 +533,19 @@ calculate_state_tax_credits <- function(calculations_df,
   base_credits    <- tax_state_credits_df
   brackets_credit <- tax_state_variable_brackets_df %>%
     dplyr::filter(type == "credit")
+  
+  # Credits that have different values for younger and older children
+  additive_credit_vars <- "family_affordability_credit"
+  additive_results <- list()
+  
+  for (var in intersect(additive_credit_vars, base_credits$variable_name)) {
+    additive_results[[var]] <- .calculate_additive_credit(
+      calculations_df,
+      base_credits %>% dplyr::filter(variable_name == var),
+      brackets_credit %>% dplyr::filter(variable_name == var),
+      var
+    )
+  }
   
   if (nrow(brackets_credit) > 0) {
     base_ref <- base_credits %>%
@@ -443,7 +618,7 @@ calculate_state_tax_credits <- function(calculations_df,
   
   special_credit_vars <- union(
     multi_method_credit_vars,
-    union(auxiliary_credit_param_vars, delegated_credit_vars)
+    union(additive_credit_vars, union(auxiliary_credit_param_vars, delegated_credit_vars))
   )
   
   credit_vars <- state_credits %>%
@@ -536,6 +711,18 @@ calculate_state_tax_credits <- function(calculations_df,
       calculations_df <- calculations_df %>%
         dplyr::mutate(state_nonrefundable_credits = state_nonrefundable_credits + .data[[credit_col]])
     }
+  }
+  
+  # Add any additive credit results to the calculations_df and update totals
+  for (var in names(additive_results)) {
+    result <- additive_results[[var]]
+    calculations_df[[paste0("credit_", tolower(var))]] <- result$value
+    total_col <- if (result$refundable == 1L) {
+      "state_refundable_credits"
+    } else {
+      "state_nonrefundable_credits"
+    }
+    calculations_df[[total_col]] <- calculations_df[[total_col]] + result$value
   }
   
   # Special-case credit formulas
