@@ -616,9 +616,10 @@ calculate_state_tax_credits <- function(calculations_df,
     "special_wa_wftc"
   )
   
-  special_credit_vars <- union(additive_credit_vars, 
-                               union(auxiliary_credit_param_vars, 
-                                     delegated_credit_vars))
+  special_credit_vars <- union(
+    multi_method_credit_vars,
+    union(additive_credit_vars, union(auxiliary_credit_param_vars, delegated_credit_vars))
+  )
   
   credit_vars <- state_credits %>%
     dplyr::filter(!grepl("^special_", calculation_method)) %>%
