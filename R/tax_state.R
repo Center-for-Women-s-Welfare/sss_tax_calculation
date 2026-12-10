@@ -428,7 +428,7 @@ calculate_state_taxable_income <- function(calculations_df,
       }
       idx <- which(eligible)
       brackets <- method_brackets[
-        method_brackets$filing_status %in% c(fs, "all"), , drop = FALSE
+        fs == "all" | method_brackets$filing_status %in% c(fs, "all"), , drop = FALSE
       ]
       
       if (nrow(brackets) > 0L && !is.na(definition$value[[1]])) {
