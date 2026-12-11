@@ -535,7 +535,13 @@ calculate_state_tax_credits <- function(calculations_df,
     dplyr::filter(type == "credit")
   
   # Credits that have different values for younger and older children
-  additive_credit_vars <- "family_affordability_credit"
+  additive_credit_vars <- base_credits %>%
+    dplyr::filter(variable_name == "family_affordability_credit") %>%
+    dplyr::group_by(variable_name) %>%
+    dplyr::filter(dplyr::n_distinct(calculation_method) > 1L) %>%
+    dplyr::ungroup() %>%
+    dplyr::pull(variable_name) %>%
+    unique()
   additive_results <- list()
   
   for (var in intersect(additive_credit_vars, base_credits$variable_name)) {
@@ -686,7 +692,7 @@ calculate_state_tax_credits <- function(calculations_df,
       # Income-bracketed credit value with filing-status-specific match and "all"
       # fallback handled by .bracket_lookup().
       matched_values <- .bracket_lookup(
-        income        = calculations_df$starting_income,
+        income = floor(calculations_df$starting_income + 0.5),
         filing_status = calculations_df$state_filing_status,
         bracket_df    = rows,
         children      = calculations_df$children
