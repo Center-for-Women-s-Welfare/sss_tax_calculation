@@ -379,10 +379,20 @@ calculate_cdctc_credit <- function(df, cdctc_params_list) {
 #' @param ctc_params Dataframe with CTC parameters from tax_fed_credits_df
 #' @return Named list of CTC parameters
 extract_ctc_params <- function(ctc_params) {
+  max_refundable <- ctc_params %>%
+    filter(variable == "max_refundable") %>%
+    pull(value)
+  
+  if (length(max_refundable) != 1L || !is.numeric(max_refundable) ||
+      !is.finite(max_refundable) || max_refundable < 0) {
+    stop("CTC max_refundable must be a single nonnegative finite amount.")
+  }
+  
   list(
-    percentage            = ctc_params %>% filter(variable == "percentage") %>% pull(value),
+    percentage = ctc_params %>% filter(variable == "percentage") %>% pull(value),
     min_earning_threshold = ctc_params %>% filter(variable == "min_earning_threshold") %>% pull(value),
-    max_credit            = ctc_params %>% filter(variable == "max_per_child") %>% pull(value)
+    max_credit = ctc_params %>% filter(variable == "max_per_child") %>% pull(value),
+    max_refundable = max_refundable
   )
 }
 
@@ -401,9 +411,21 @@ calculate_ctc_credit <- function(df, ctc_params_list) {
       federal_tax_after_cdctc   = pmax(federal_cumulative_tax - cdctc_credit, 0),
       ctc_nonrefundable         = pmin(ctc_credit_base, federal_tax_after_cdctc),
       ctc_income_based_refund   = pmax(0, ctc_params_list$percentage * (starting_income - ctc_params_list$min_earning_threshold)),
-      ctc_refund_1to2_children  = ifelse(children <= 2, pmin(ctc_credit_base - ctc_nonrefundable, ctc_income_based_refund), 0),
+      ctc_refund_1to2_children = ifelse(
+        children <= 2,
+        pmin(ctc_credit_base - ctc_nonrefundable, 
+             ctc_income_based_refund,
+             children * ctc_params_list$max_refundable),
+        0
+      ),
       ctc_payroll_based_refund  = pmax(0, total_fed_payroll_tax - eitc_credit),
-      ctc_refund_3plus_children = ifelse(children >= 3, pmin(ctc_credit_base - ctc_nonrefundable, ctc_payroll_based_refund), 0),
+      ctc_refund_3plus_children = ifelse(
+        children >= 3,
+        pmin(ctc_credit_base - ctc_nonrefundable, 
+             ctc_payroll_based_refund,
+             children * ctc_params_list$max_refundable),
+        0
+      ),
       ctc_refundable            = ctc_refund_1to2_children + ctc_refund_3plus_children,
       ctc_credit                = ctc_nonrefundable + ctc_refundable
     )
